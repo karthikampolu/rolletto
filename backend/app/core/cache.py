@@ -40,6 +40,12 @@ class TTLStore:
             cache[key] = value
         return value
 
+    def peek(self, namespace: str, key: str) -> object | None:
+        """Return the cached value for ``key`` without computing it (None if absent or expired)."""
+        with self._lock:
+            cache = self._caches.get(namespace)
+            return cache.get(key) if cache is not None else None
+
     def clear(self) -> None:
         with self._lock:
             for cache in self._caches.values():

@@ -25,6 +25,15 @@ def health(service: CompanyService = Depends(get_service)) -> HealthResponse:
     return HealthResponse(status="ok", version=__version__, provider=service.provider.name)
 
 
+@router.get("/diagnostics", tags=["meta"])
+@limiter.limit("10/minute")
+def diagnostics(request: Request, service: CompanyService = Depends(get_service)) -> dict:
+    """Which Yahoo Finance services work from this server (results cached for two minutes)."""
+    diagnose = getattr(service.provider, "diagnose", None)
+    checks = diagnose() if diagnose else []
+    return {"provider": service.provider.name, "checks": checks, "all_ok": all(c["ok"] for c in checks)}
+
+
 @router.get("/search", response_model=list[SearchResult], tags=["company"])
 @limiter.limit(settings.rate_limit_default)
 def search(request: Request, q: str = Query(min_length=1, max_length=60), service: CompanyService = Depends(get_service)) -> list[SearchResult]:

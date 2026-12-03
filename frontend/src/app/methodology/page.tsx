@@ -134,7 +134,11 @@ export default function MethodologyPage() {
         <H2 id="wacc" n="03">
           Cost of capital
         </H2>
-        <P>The cost of equity follows CAPM with a Blume-adjusted beta, which pulls the raw regression beta toward the market average of 1:</P>
+        <P>
+          The cost of equity follows CAPM. The raw beta is a regression of five years of monthly returns against the listing&apos;s local index
+          (S&amp;P 500 for US listings, NIFTY 50 for NSE, FTSE 100 for London, and so on) — Yahoo&apos;s published beta, used only as a fallback, is
+          measured against the US market even for foreign listings. It is then Blume-adjusted, pulling it toward the market average of 1:
+        </P>
         <Formula tex={String.raw`\beta_{adj} = 0.67\,\beta_{raw} + 0.33 \qquad K_e = R_f + \beta_{adj}\cdot ERP`} />
         <Formula tex={String.raw`WACC = \frac{E}{D+E}\,K_e + \frac{D}{D+E}\,K_d\,(1-t)`} />
         <P>

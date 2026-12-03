@@ -47,6 +47,7 @@ class MarketData(BaseModel):
     shares_outstanding: float
     market_cap: float
     beta: float | None = None
+    beta_source: str | None = Field(default=None, description="How the raw beta was obtained")
     total_debt: float | None = None
     cash: float | None = None
     enterprise_value: float | None = None
@@ -59,6 +60,7 @@ class MarketData(BaseModel):
     fx_rate: float = 1.0
     trading_currency: str
     price_in_trading_currency: float
+    source_note: str | None = Field(default=None, description="Set when data came from fallback sources rather than Yahoo's quote service")
 
 
 class FinancialYear(BaseModel):

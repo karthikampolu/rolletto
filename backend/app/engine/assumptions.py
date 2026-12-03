@@ -180,7 +180,8 @@ def derive_defaults(fin: Financials, market: MarketData, country_name: str, coun
     d["equity_risk_premium"] = _Derived(country.equity_risk_premium, "Country default", f"{country_name} equity risk premium incl. country risk.")
     if market.beta is not None:
         b, capped = _clamp(blume_adjust(market.beta), BETA_FLOOR, BETA_CAP)
-        d["beta"] = _Derived(b, "Provider beta, Blume-adjusted", f"Raw beta {market.beta:.2f} → 0.67×β + 0.33 = {blume_adjust(market.beta):.2f}"
+        d["beta"] = _Derived(b, "Regression beta, Blume-adjusted" if market.beta_source and "regression" in market.beta_source else "Provider beta, Blume-adjusted",
+                             f"Raw beta {market.beta:.2f} ({market.beta_source or 'provider'}) → 0.67×β + 0.33 = {blume_adjust(market.beta):.2f}"
                              + (f", bounded to [{BETA_FLOOR}, {BETA_CAP}]." if capped else "."))
     else:
         d["beta"] = _Derived(1.0, "Fallback", "Beta unavailable; market beta of 1.0 assumed.")

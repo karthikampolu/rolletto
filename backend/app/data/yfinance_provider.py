@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -24,6 +25,7 @@ from app.core.errors import TickerNotFoundError, UpstreamError
 from app.data.normalize import NormalizationReport, RawStatements, normalize_statements
 from app.data.peers import curated_peers
 from app.data.provider import PeerSnapshot
+from app.data.yahoo_fallback import build_info, market_for, monthly_beta, trailing_dividends
 from app.schemas.company import CompanyProfile, Financials, MarketData, PricePoint, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -33,6 +35,8 @@ T = TypeVar("T")
 MINOR_UNITS: dict[str, tuple[str, float]] = {"GBp": ("GBP", 0.01), "GBX": ("GBP", 0.01), "ZAc": ("ZAR", 0.01), "ILA": ("ILS", 0.01)}
 
 EQUITY_QUOTE_TYPES = {"EQUITY"}
+#: After Yahoo's quote service refuses this server, skip it for this long and go straight to the fallback.
+BLOCK_MEMORY_S = 600
 
 
 def _num(value: Any) -> float | None:
@@ -59,11 +63,11 @@ class YFinanceProvider:
 
     # ------------------------------------------------------------------ plumbing
 
-    def _call(self, label: str, fn: Callable[[], T]) -> T:
-        """Run a yfinance call with a hard timeout and exponential-backoff retries."""
+    def _call(self, label: str, fn: Callable[[], T], attempts: int | None = None) -> T:
+        """Run a yfinance call with a hard timeout and exponential-backoff retries (``attempts`` overrides the default)."""
 
         @retry(
-            stop=stop_after_attempt(self._settings.provider_retries),
+            stop=stop_after_attempt(attempts or self._settings.provider_retries),
             wait=wait_exponential(multiplier=0.5, max=4),
             retry=retry_if_not_exception_type(TickerNotFoundError),
             reraise=True,
@@ -89,17 +93,114 @@ class YFinanceProvider:
             raise UpstreamError(f"Yahoo Finance is unavailable or rate-limited ({label}). Try again shortly.") from exc
 
     def _info(self, ticker: str) -> dict[str, Any]:
+        """Company quote fields. Uses Yahoo's quote service, falling back to other Yahoo services if it refuses."""
+
         def load() -> dict[str, Any]:
-            try:
-                info = self._call(f"{ticker} info", lambda: yf.Ticker(ticker).info) or {}
-            except TickerNotFoundError as exc:
-                self._raise_not_found_or_blocked(ticker, f"info call failed: {exc.__cause__ or exc}")
-            has_price = any(_num(info.get(k)) for k in ("currentPrice", "regularMarketPrice", "previousClose"))
-            if not has_price or not (info.get("longName") or info.get("shortName")):
-                self._raise_not_found_or_blocked(ticker, f"info had no price/name (keys: {sorted(info)[:12]})")
-            return info
+            if self._quote_blocked():
+                reason = "quote service recently refused this server"
+            else:
+                try:
+                    info = self._call(f"{ticker} info", lambda: yf.Ticker(ticker).info) or {}
+                    has_price = any(_num(info.get(k)) for k in ("currentPrice", "regularMarketPrice", "previousClose"))
+                    if has_price and (info.get("longName") or info.get("shortName")):
+                        return info
+                    reason = f"quote had no price/name (keys: {sorted(info)[:12]})"
+                except (TickerNotFoundError, UpstreamError) as exc:
+                    reason = f"quote call failed: {exc.__cause__ or exc}"
+            logger.warning("Quote service unavailable for %s (%s); trying fallback sources", ticker, reason)
+            fallback = self._fallback_info(ticker)
+            if fallback is not None:
+                self._cache.get_or_set("quote_blocked", "flag", BLOCK_MEMORY_S, lambda: True)
+                return fallback
+            self._raise_not_found_or_blocked(ticker)
+            raise AssertionError("unreachable")
 
         return self._cache.get_or_set("info", ticker, self._settings.cache_ttl_market_s, load)
+
+    def _quote_blocked(self) -> bool:
+        return self._cache.peek("quote_blocked", "flag") is True
+
+    def _regression_beta(self, ticker: str) -> tuple[float | None, str | None]:
+        """Beta of 5-year monthly returns against the listing's local index, and a label describing it.
+
+        Preferred over Yahoo's published beta, which is measured against the US market even for
+        non-US listings (e.g. it makes large Indian companies look almost riskless).
+        """
+        _, index = market_for(ticker)
+        stock, bench = self._monthly_closes(ticker), self._monthly_closes(index)
+        if stock is None or bench is None:
+            return None, None
+        beta = monthly_beta(stock, bench)
+        return (beta, f"5-year monthly regression vs {index}") if beta is not None else (None, None)
+
+    def _raw_statements(self, ticker: str) -> RawStatements:
+        def load() -> RawStatements:
+            def fetch() -> RawStatements:
+                t = yf.Ticker(ticker)
+                return RawStatements(income=t.income_stmt, balance=t.balance_sheet, cashflow=t.cashflow)
+
+            return self._call(f"{ticker} financials", fetch)
+
+        return self._cache.get_or_set("statements", ticker, self._settings.cache_ttl_financials_s, load)
+
+    def _monthly_closes(self, ticker: str) -> pd.Series | None:
+        """Five years of monthly closes (used for regression beta); None if unavailable."""
+
+        def load() -> pd.Series | None:
+            try:
+                hist = self._call(f"{ticker} monthly", lambda: yf.Ticker(ticker).history(period="5y", interval="1mo", auto_adjust=True))
+            except (TickerNotFoundError, UpstreamError):
+                return None
+            return None if hist is None or hist.empty else hist["Close"]
+
+        return self._cache.get_or_set("monthly", ticker, self._settings.cache_ttl_financials_s, load)
+
+    def _fallback_info(self, ticker: str) -> dict[str, Any] | None:
+        """Rebuild the quote fields from the chart, search and statement services.
+
+        Returns None when the chart has no prices for ``ticker`` (so the caller can decide between
+        "unknown ticker" and "Yahoo unreachable"); raises ``UpstreamError`` if prices exist but the
+        statements needed for a valuation are also refused.
+        """
+
+        def chart() -> tuple[pd.DataFrame, dict[str, Any]]:
+            t = yf.Ticker(ticker)
+            hist = t.history(period="5y", interval="1mo", auto_adjust=False)
+            return hist, dict(t.history_metadata or {})
+
+        try:
+            # One attempt: an empty or malformed chart usually means an unknown ticker, which retries won't fix.
+            hist, meta = self._call(f"{ticker} chart", chart, attempts=1)
+        except (TickerNotFoundError, UpstreamError):
+            return None
+        if hist is None or hist.empty or not meta.get("regularMarketPrice"):
+            return None
+
+        blocked = UpstreamError(
+            "Yahoo Finance is refusing company data to this server right now (common on shared cloud hosts). Try again later.",
+            code="upstream_blocked",
+            details={"ticker": ticker},
+        )
+        _, scale = _major_unit(meta.get("currency"))
+        trading_ccy, _ = _major_unit(meta.get("currency"))
+        try:
+            fin, _ = normalize_statements(self._raw_statements(ticker), trading_ccy)
+        except (TickerNotFoundError, UpstreamError) as exc:
+            raise blocked from exc
+        if not fin.years:
+            raise blocked
+        try:
+            quotes = self._call(f"search {ticker}", lambda: yf.Search(ticker, max_results=5, news_count=0, lists_count=0).quotes) or []
+        except (TickerNotFoundError, UpstreamError):
+            quotes = []
+        match = next((q for q in quotes if str(q.get("symbol", "")).upper() == ticker.upper()), None)
+        dividends = trailing_dividends(hist["Dividends"]) if "Dividends" in hist else None
+        try:
+            info = build_info(ticker, meta, fin.years[-1], scale, match, dividends)
+        except ValueError as exc:
+            raise blocked from exc
+        logger.info("Built fallback profile for %s (sector=%s, industry=%s)", ticker, info.get("sector"), info.get("industry"))
+        return info
 
     def _has_prices(self, ticker: str) -> bool:
         """True if Yahoo's chart endpoint returns recent prices for ``ticker`` (a lighter, separate API)."""
@@ -110,19 +211,11 @@ class YFinanceProvider:
             logger.warning("yfinance chart probe for %s failed: %s", ticker, exc)
             return False
 
-    def _raise_not_found_or_blocked(self, ticker: str, reason: str) -> None:
-        """An empty quote can mean a bad ticker *or* Yahoo refusing this server. Tell them apart.
+    def _raise_not_found_or_blocked(self, ticker: str) -> None:
+        """No quote and no chart prices: either the ticker doesn't exist or Yahoo is refusing this server.
 
-        If the ticker (or a known-good reference ticker) has chart prices, the symbol exists or Yahoo is
-        reachable, so the empty quote is Yahoo blocking the quote endpoint for this server's IP address.
+        A known-good reference ticker tells them apart.
         """
-        logger.warning("Quote for %s unavailable: %s", ticker, reason)
-        if self._has_prices(ticker):
-            raise UpstreamError(
-                "Yahoo Finance is refusing company data to this server right now (common on shared cloud hosts). Try again later.",
-                code="upstream_blocked",
-                details={"ticker": ticker},
-            )
         reachable = self._cache.get_or_set("probe", "AAPL", 600, lambda: self._has_prices("AAPL"))
         if not reachable:
             raise UpstreamError(
@@ -130,6 +223,29 @@ class YFinanceProvider:
                 code="upstream_blocked",
             )
         raise TickerNotFoundError(f"No listed company found for ticker '{ticker}'.", details={"ticker": ticker})
+
+    def diagnose(self) -> list[dict[str, Any]]:
+        """Check each Yahoo service this app uses, from this server. Cached briefly to avoid hammering Yahoo."""
+
+        def run() -> list[dict[str, Any]]:
+            checks: list[tuple[str, Callable[[], bool]]] = [
+                ("chart (prices)", lambda: not yf.Ticker("AAPL").history(period="5d").empty),
+                ("search", lambda: bool(yf.Search("apple", max_results=3, news_count=0, lists_count=0).quotes)),
+                ("quote (company details)", lambda: bool((yf.Ticker("AAPL").info or {}).get("longName"))),
+                ("financial statements", lambda: not yf.Ticker("AAPL").income_stmt.empty),
+            ]
+            results = []
+            for name, fn in checks:
+                start = time.perf_counter()
+                try:
+                    ok = bool(self._pool.submit(fn).result(timeout=self._settings.provider_timeout_s))
+                    error = None if ok else "empty response"
+                except Exception as exc:  # noqa: BLE001 - report any failure verbatim
+                    ok, error = False, f"{type(exc).__name__}: {str(exc)[:200]}"
+                results.append({"service": name, "ok": ok, "ms": round((time.perf_counter() - start) * 1000), "error": error})
+            return results
+
+        return self._cache.get_or_set("diagnose", "yahoo", 120, run)
 
     # ------------------------------------------------------------------ DataProvider
 
@@ -176,16 +292,9 @@ class YFinanceProvider:
 
     def get_financials(self, ticker: str) -> tuple[Financials, NormalizationReport]:
         profile = self.get_profile(ticker)
-
-        def load() -> tuple[Financials, NormalizationReport]:
-            def fetch() -> RawStatements:
-                t = yf.Ticker(ticker)
-                return RawStatements(income=t.income_stmt, balance=t.balance_sheet, cashflow=t.cashflow)
-
-            raw = self._call(f"{ticker} financials", fetch)
-            return normalize_statements(raw, profile.currency)
-
-        return self._cache.get_or_set("financials", ticker, self._settings.cache_ttl_financials_s, load)
+        return self._cache.get_or_set(
+            "financials", ticker, self._settings.cache_ttl_financials_s, lambda: normalize_statements(self._raw_statements(ticker), profile.currency)
+        )
 
     def get_price_history(self, ticker: str, period: str = "1y") -> list[PricePoint]:
         info = self._info(ticker)
@@ -234,12 +343,16 @@ class YFinanceProvider:
         debt = _num(info.get("totalDebt"))
         cash = _num(info.get("totalCash"))
         market_cap = mcap_t * fx
+        beta, beta_source = self._regression_beta(ticker)
+        if beta is None and _num(info.get("beta")) is not None:
+            beta, beta_source = _num(info.get("beta")), "Yahoo Finance published beta"
         return MarketData(
             currency=reporting_ccy,
             price=price_t * fx,
             shares_outstanding=shares,
             market_cap=market_cap,
-            beta=_num(info.get("beta")),
+            beta=beta,
+            beta_source=beta_source,
             total_debt=debt,
             cash=cash,
             enterprise_value=market_cap + (debt or 0.0) - (cash or 0.0),
@@ -252,6 +365,7 @@ class YFinanceProvider:
             fx_rate=fx,
             trading_currency=trading_ccy,
             price_in_trading_currency=price_t,
+            source_note=info.get("_fallback_note"),
         )
 
     def get_peer_candidates(self, ticker: str, profile: CompanyProfile) -> list[str]:

@@ -42,6 +42,8 @@ def assess_quality(fin: Financials, market: MarketData, report: NormalizationRep
 
     if market.beta is None:
         add("missing_beta", "info", "Beta is not reported; a sector-neutral beta of 1.0 is used (overridable).")
+    if market.source_note:
+        add("fallback_sources", "info", market.source_note)
     if market.fx_rate != 1.0:
         add("fx_converted", "info", f"Shares trade in {market.trading_currency} but report in {market.currency}; "
             f"market data converted at {market.fx_rate:.4f} {market.currency}/{market.trading_currency}.")
