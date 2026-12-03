@@ -23,7 +23,7 @@ from app.core.cache import TTLStore
 from app.core.config import Settings
 from app.core.errors import TickerNotFoundError, UpstreamError
 from app.data.normalize import NormalizationReport, RawStatements, normalize_statements
-from app.data.peers import curated_peers
+from app.data.peers import backup_peers, curated_peers
 from app.data.provider import PeerSnapshot
 from app.data.yahoo_fallback import build_info, market_for, monthly_beta, trailing_dividends
 from app.schemas.company import CompanyProfile, Financials, MarketData, PricePoint, SearchResult
@@ -381,6 +381,8 @@ class YFinanceProvider:
         for kind, key in (("industry", profile.industry_key), ("sector", profile.sector_key)):
             if key:
                 candidates += self._leaders(kind, key)
+        if not candidates:
+            candidates = backup_peers(profile)
         return [p for p in dict.fromkeys(candidates) if p != ticker]
 
     def _leaders(self, kind: str, key: str) -> list[str]:

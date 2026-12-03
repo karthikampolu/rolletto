@@ -72,3 +72,14 @@ def test_build_info_minor_units_and_missing_shares():
     no_shares = latest.model_copy(update={"shares_outstanding": None})
     with pytest.raises(ValueError):
         build_info("ACME", {"regularMarketPrice": 12.0}, no_shares, 1.0, None, None)
+
+
+def test_backup_peers_prefers_industry_then_sector():
+    from app.data.peers import backup_peers
+    from tests.fixtures.acme import acme_profile
+
+    ko = acme_profile("KO", industry="Beverages - Non-Alcoholic", sector="Consumer Defensive")
+    peers = backup_peers(ko)
+    assert peers[:4] == ["PEP", "KDP", "MNST", "CELH"]
+    assert "KO" not in peers and "WMT" in peers
+    assert backup_peers(acme_profile("X", industry="Unknown", sector="Unknown")) == []
